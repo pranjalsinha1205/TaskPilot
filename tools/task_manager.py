@@ -240,7 +240,7 @@ def update_task_priority(task_id: int, priority: int):
 def mark_task_not_complete(task_id: int):
 
     if not isinstance(task_id, int) or isinstance(task_id, bool):
-            raise TypeError("Task ID must be an integer.")
+        raise TypeError("Task ID must be an integer.")
 
     with get_connection() as connection:
         cursor = connection.cursor()

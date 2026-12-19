@@ -1,3 +1,5 @@
 python-dotenv
 groq
-
+pytest
+bs4
+requests

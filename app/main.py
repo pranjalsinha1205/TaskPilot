@@ -48,6 +48,142 @@ SYSTEM_MESSAGE = {
 
 MAX_RETRIES = 2
 
+CONFIRMATION_REQUIRED = {
+    "delete_task",
+}
+
+pending_action = None
+
+def all_dependencies_complete(
+        action: dict, planned_actions: list[dict]
+    ):
+    dependencies = action['depends_on']
+    if len(dependencies) == 0:
+        return True
+    dependency_status = [
+        i['status']
+        for i in planned_actions
+        if i['id'] in dependencies
+    ]
+
+    return all(
+        status == 'completed'
+        for status in dependency_status
+    )
+
+def planner(planned_actions: list[dict]):
+    executable_actions = []
+
+    for action in planned_actions:
+        if action['status'] != 'pending':
+            continue
+        if all_dependencies_complete(action, planned_actions):
+            executable_actions.append(action)
+
+    return executable_actions
+
+def action_executor(action):
+    tool_name = action['tool']
+    arguments = action['arguments']
+    return execute_tool(tool_name, json.dumps(arguments))
+
+def execute_plan(
+    planned_actions: list[dict],
+    action_executor
+):
+    while True:
+        executable_action = planner(planned_actions)
+        
+        if not executable_action:
+            break
+
+        for action in executable_action:
+            try:
+                action['result'] = action_executor(action)
+                action['status'] = 'completed'
+            except Exception as e:
+                action['status'] = 'failed'
+                action['error'] = str(e)
+
+        mark_blocked_actions(planned_actions)
+
+    return planned_actions
+
+def dependencies_blocked(
+        action: dict, planned_actions: list[dict]
+    ):
+    dependencies = action['depends_on']
+    if len(dependencies) == 0:
+        return False
+    dependency_status = [
+        i['status']
+        for i in planned_actions
+        if i['id'] in dependencies
+    ]
+
+    return any(
+        status in ('failed', 'blocked')
+        for status in dependency_status
+    )
+
+def mark_blocked_actions(planned_actions):
+    while True:
+        dependencies_failure = [
+            i for i in planned_actions
+            if i['status'] == 'pending' and
+            dependencies_blocked(i, planned_actions)
+        ]
+
+        if not dependencies_failure:
+            break
+
+        for action in dependencies_failure:
+            action['status'] = 'blocked'
+
+    return planned_actions
+
+def requires_confirmation(tool_name):
+    return tool_name in CONFIRMATION_REQUIRED
+
+def has_unique_ids(planned_actions: list[dict]):
+    ids = [action['id'] for action in planned_actions]
+    return len(ids) == len(set(ids))
+
+def dependencies_exist(planned_actions: list[dict]):
+    dependencies = [] 
+    # not using list comprehension because the depends_on can be more than 1.
+    for action in planned_actions:
+        dependencies += action['depends_on']
+
+    dependencies = set(dependencies)
+
+    ids = [action['id'] for action in planned_actions]
+    ids = set(ids)
+
+    for dependency in dependencies:
+        if dependency not in ids:
+            return False
+    return True
+
+def self_dependency(planned_actions):
+    invalid_actions = [
+        action for action in planned_actions
+        if action['id'] in action['depends_on']
+    ]
+    return bool(invalid_actions)
+
+def validate_plan(planned_actions: list[dict]):
+    if not has_unique_ids(planned_actions):
+        raise ValueError("Duplicate action IDs.")
+
+    if not dependencies_exist(planned_actions):
+        raise ValueError("A dependency does not exist.")
+
+    if self_dependency(planned_actions):
+        raise ValueError("An action cannot depend on itself.")
+
+    return True
+
 def get_llm_response(messages):
     response = client.chat.completions.create(
         model=model,
@@ -100,6 +236,9 @@ def execute_tool(tool_name, raw_arguments):
     return result
 
 def process_tool_calls(tool_calls, messages, attempts):
+
+    global pending_action
+
     for tool_call in tool_calls:
         tool_name = tool_call.function.name
         
@@ -121,6 +260,13 @@ def process_tool_calls(tool_calls, messages, attempts):
                 result = f"Maximum retries exceeded for tool '{tool_name}'. Do not retry this operation."
             else:
                 try:
+                    if requires_confirmation(tool_name):
+                        pending_action = {
+                            "tool_name": tool_name,
+                            "arguments": arguments,
+                            "tool_call_id": tool_call.id
+                        }
+                        return True
                     result = execute_tool(tool_name, json.dumps(arguments))
                     attempts.pop(attempt_key, None)
                 except Exception as e:
@@ -135,26 +281,40 @@ def process_tool_calls(tool_calls, messages, attempts):
             'name': tool_name,
             'content': str(result)
         })
+    
+    return False
 
-def get_response(user_message: str, context=None) -> str:
-    if context is None:
-        context = []
+def handle_pending_action(user_input, context):
+    global pending_action
 
-    attempts = {}
+    tool_name = pending_action["tool_name"]
+    arguments = pending_action["arguments"]
 
-    messages = [SYSTEM_MESSAGE, *context]
+    if user_input.lower() == "y":
+        try:
+            result = execute_tool(tool_name, json.dumps(arguments))
+        except Exception as e:
+            result = f"Tool execution failed: {e}"
 
-    messages.append({
-        "role": "user",
-        "content": user_message
-    })
+    elif user_input.lower() == "n":
+        result = "The user rejected this operation. The action was NOT executed."
 
-    print(f"[DEBUG] New request. Attempts: {attempts}")
+    else:
+        return "Please answer y or n."
+
+    tool_call_id = pending_action["tool_call_id"]
+
+    pending_action = None
+
+    return tool_name, tool_call_id, result
+
+def run_agent(messages, context, attempts=None):
+    if attempts is None:
+        attempts = {}
 
     MAX_TOOL_ROUNDS = 10
 
     for round_number in range(MAX_TOOL_ROUNDS):
-
         print(f"\n[DEBUG] Tool round: {round_number + 1}")
 
         assistant_message = get_llm_response(messages)
@@ -173,11 +333,15 @@ def get_response(user_message: str, context=None) -> str:
 
         messages.append(assistant_message)
 
-        process_tool_calls(
+        confirmation_required = process_tool_calls(
             tool_calls=tool_calls,
             messages=messages,
             attempts=attempts
         )
+
+        if confirmation_required:
+            context[:] = messages[1:]
+            return "This action requires your confirmation."
 
     answer = "I couldn't complete the request within the allowed tool-call limit."
 
@@ -189,6 +353,35 @@ def get_response(user_message: str, context=None) -> str:
 
     return answer
 
+def resume_after_confirmation(
+        tool_name, tool_call_id, tool_result, context
+    ):
+
+    context.append({
+        'role': 'tool',
+        'tool_call_id': tool_call_id,
+        'name': tool_name,
+        'content': str(tool_result)
+    })
+
+    messages = [SYSTEM_MESSAGE, *context]
+
+    return run_agent(messages=messages, context=context)
+
+def get_response(user_message: str, context=None) -> str:
+    if context is None:
+        context = []
+
+    messages = [SYSTEM_MESSAGE, *context]
+
+    messages.append({
+        "role": "user",
+        "content": user_message
+    })
+    print("[DEBUG] New request.")
+    
+    return run_agent(messages=messages, context=context)
+
 if __name__ == "__main__":
     context = []
     initialize_database()
@@ -196,6 +389,23 @@ if __name__ == "__main__":
         user_input = input("\nYou: ")
         user_input = user_input.strip()
         if not user_input:
+            continue
+        if pending_action is not None:
+            confirmation_result = handle_pending_action(user_input, context)
+
+            if isinstance(confirmation_result, tuple):
+                tool_name, tool_call_id, result = confirmation_result
+
+                answer = resume_after_confirmation(
+                    tool_name,
+                    tool_call_id,
+                    result,
+                    context
+                )
+            else:
+                answer = confirmation_result
+
+            print(f"\nTaskPilot: {answer}")
             continue
         if user_input.lower() in ["exit", "quit"]:
             context = []

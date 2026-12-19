@@ -1,11 +1,19 @@
 import sqlite3
 from pathlib import Path
+from contextlib import contextmanager
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "taskpilot.db"
 
+@contextmanager
 def get_connection():
-    return sqlite3.connect(DB_PATH)
+    connection = sqlite3.connect(DB_PATH)
+    
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 def initialize_database():
     with get_connection() as connection:
