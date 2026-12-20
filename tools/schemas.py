@@ -63,8 +63,10 @@ ADD_TASK_TOOL = {
                 },
                 "priority": {
                     "type": "integer",
-                    "description": "priority of task",
-                    "default": 3 
+                    "description": "Priority of the task, from 1 (lowest) to 5 (highest).",
+                    "minimum": 1,
+                    "maximum": 5,
+                    "default": 3
                 }
             },
             "required": ["title"],
@@ -219,7 +221,9 @@ UPDATE_TASK_PRIORITY_TOOL = {
                 },
                 "priority": {
                     "type": "integer",
-                    "description": "priority of task"
+                    "description": "New priority of the task, from 1 (lowest) to 5 (highest).",
+                    "minimum": 1,
+                    "maximum": 5
                 }
             },
             "required": ["task_id", "priority"],
@@ -250,3 +254,16 @@ MARK_TASK_NOT_COMPLETE_TOOL = {
     }
 }
 
+ALL_TOOLS = [
+    CALCULATOR_TOOL,
+    DATETIME_TOOL,
+    ADD_TASK_TOOL,
+    LIST_ALL_TASKS_TOOL,
+    MARK_TASK_COMPLETE_TOOL,
+    DELETE_TASK_TOOL,
+    RESTORE_TASK_TOOL,
+    LIST_DELETED_TASKS_TOOL,
+    UPDATE_TASK_TITLE_TOOL,
+    UPDATE_TASK_PRIORITY_TOOL,
+    MARK_TASK_NOT_COMPLETE_TOOL
+]
