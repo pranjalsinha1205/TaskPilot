@@ -15,9 +15,18 @@ from tools.schemas import (
     MARK_TASK_NOT_COMPLETE_TOOL
 )
 from tools.registry import TOOLS
+from tools.task_manager import get_task_by_id
+
 from database.db import initialize_database
 
-from scheduler.engine import execute_plan, validate_plan
+from scheduler.engine import (
+    execute_plan, 
+    validate_execution_graph,
+    ActionRequiresConfirmation
+)
+
+from planner.planner import generate_plan
+from planner.validator import validate_plan
 
 load_dotenv()
 
@@ -55,14 +64,97 @@ CONFIRMATION_REQUIRED = {
 }
 
 pending_action = None
+pending_plan = None
 
 def requires_confirmation(tool_name):
     return tool_name in CONFIRMATION_REQUIRED
 
 def action_executor(action):
     tool_name = action['tool']
+
+    if requires_confirmation(tool_name):
+        raise ActionRequiresConfirmation()
+
     arguments = action['arguments']
     return execute_tool(tool_name, json.dumps(arguments))
+
+def run_planned_request(user_request):
+    global pending_plan
+
+    plan = generate_plan(user_request=user_request)
+
+    actions = validate_plan(plan)
+
+    validate_execution_graph(actions)
+
+    result = execute_plan(
+        planned_actions=actions,
+        action_executor=action_executor
+    )
+
+    pending = next(
+        (
+            action for action in result
+            if action['status'] == 'waiting_for_confirmation'
+        ),
+        None
+    )
+
+    if pending:
+        pending_plan = result
+        return result
+
+    return result
+
+def resume_planned_request(confirmed: bool):
+    global pending_plan
+
+    if pending_plan is None:
+        raise ValueError("There is no pending plan to resume.")
+
+    waiting_action = next(
+        (
+            action for action in pending_plan
+            if action['status'] == 'waiting_for_confirmation'
+        ),
+        None
+    )
+
+    if waiting_action is None:
+        raise ValueError("No action is waiting for confirmation.")
+
+    if confirmed:
+        try:
+            result = execute_tool(
+                waiting_action['tool'],
+                json.dumps(waiting_action['arguments'])
+            )
+
+            waiting_action['result'] = result
+            waiting_action['status'] = 'completed'
+
+        except Exception as e:
+            waiting_action['status'] = 'failed'
+            waiting_action['error'] = str(e)
+
+    else:
+        waiting_action['status'] = 'cancelled'
+
+    
+    result = execute_plan(
+        planned_actions=pending_plan,
+        action_executor=action_executor
+    )
+
+    pending = any(
+        action['status'] == 'waiting_for_confirmation'
+        for action in result
+    )
+
+    if not pending:
+        pending_plan = None
+
+    return result
 
 def get_llm_response(messages):
     response = client.chat.completions.create(
@@ -141,12 +233,24 @@ def process_tool_calls(tool_calls, messages, attempts):
             else:
                 try:
                     if requires_confirmation(tool_name):
-                        pending_action = {
-                            "tool_name": tool_name,
-                            "arguments": arguments,
-                            "tool_call_id": tool_call.id
-                        }
-                        return True
+
+                        if tool_name == "delete_task":
+                            task = get_task_by_id(arguments['task_id'])
+
+                            if task['deleted']:
+                                result = (
+                                    f"Task '{task['title']}' (ID: {task['id']}) "
+                                    "has already been deleted."
+                                )
+
+                            else:
+                                pending_action = {
+                                    "tool_name": tool_name,
+                                    "arguments": arguments,
+                                    "tool_call_id": tool_call.id,
+                                    "task_title": task['title']
+                                }
+                                return True                            
                     result = execute_tool(tool_name, json.dumps(arguments))
                     attempts.pop(attempt_key, None)
                 except Exception as e:
@@ -170,13 +274,13 @@ def handle_pending_action(user_input, context):
     tool_name = pending_action["tool_name"]
     arguments = pending_action["arguments"]
 
-    if user_input.lower() == "y":
+    if user_input.strip().lower() == "y":
         try:
             result = execute_tool(tool_name, json.dumps(arguments))
         except Exception as e:
             result = f"Tool execution failed: {e}"
 
-    elif user_input.lower() == "n":
+    elif user_input.strip().lower() == "n":
         result = "The user rejected this operation. The action was NOT executed."
 
     else:
@@ -221,7 +325,14 @@ def run_agent(messages, context, attempts=None):
 
         if confirmation_required:
             context[:] = messages[1:]
-            return "This action requires your confirmation."
+
+            action = pending_action
+
+            return (
+                f"Are you sure you want to delete "
+                f"'{action['task_title']}' (ID: {action['arguments']['task_id']})? "
+                "Proceed? (y/n)"
+            )
 
     answer = "I couldn't complete the request within the allowed tool-call limit."
 
@@ -265,6 +376,7 @@ def get_response(user_message: str, context=None) -> str:
 if __name__ == "__main__":
     context = []
     initialize_database()
+
     while True:
         user_input = input("\nYou: ")
         user_input = user_input.strip()

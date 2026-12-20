@@ -1,3 +1,6 @@
+class ActionRequiresConfirmation(Exception):
+    pass
+
 def all_dependencies_complete(
         action: dict, planned_actions: list[dict]
     ):
@@ -26,25 +29,28 @@ def planner(planned_actions: list[dict]):
 
     return executable_actions
 
-def execute_plan(
-    planned_actions: list[dict],
-    action_executor
-):
+def execute_plan(planned_actions, action_executor):
     while True:
-        executable_action = planner(planned_actions)
-        
-        if not executable_action:
+
+        mark_blocked_actions(planned_actions)
+
+        executable_actions = planner(planned_actions)
+
+        if not executable_actions:
             break
 
-        for action in executable_action:
+        for action in executable_actions:
             try:
                 action['result'] = action_executor(action)
                 action['status'] = 'completed'
+
+            except ActionRequiresConfirmation:
+                action['status'] = 'waiting_for_confirmation'
+                return planned_actions
+
             except Exception as e:
                 action['status'] = 'failed'
                 action['error'] = str(e)
-
-        mark_blocked_actions(planned_actions)
 
     return planned_actions
 
@@ -61,7 +67,7 @@ def dependencies_blocked(
     ]
 
     return any(
-        status in ('failed', 'blocked')
+        status in ('failed', 'blocked', 'cancelled')
         for status in dependency_status
     )
 
@@ -146,7 +152,7 @@ def has_cycle(planned_actions):
 
     return False
 
-def validate_plan(planned_actions: list[dict]):
+def validate_execution_graph(planned_actions: list[dict]):
     if not has_unique_ids(planned_actions):
         raise ValueError("Duplicate action IDs.")
 

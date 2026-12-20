@@ -270,3 +270,23 @@ def mark_task_not_complete(task_id: int):
             ).fetchone()
 
         return return_formatted_task(column)
+
+def get_task_by_id(task_id: int):
+
+    if not isinstance(task_id, int) or isinstance(task_id, bool):
+        raise TypeError("Task ID must be an integer.")
+
+    with get_connection() as connection:
+        cursor = connection.cursor()
+
+        column = cursor.execute(
+            "SELECT * FROM tasks WHERE id = ?",
+            (task_id,)
+        ).fetchone()
+
+        if column is None:
+            raise KeyError(
+                f"No task with id: {task_id} found."
+            )
+
+        return return_formatted_task(column=column)
